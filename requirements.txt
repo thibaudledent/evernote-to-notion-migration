@@ -1,0 +1,7 @@
+notion-client>=2.3.0
+lxml>=4.9.0
+Pillow>=10.0.0
+tqdm>=4.65.0
+requests>=2.31.0
+pycryptodome>=3.19.0
+python-dateutil>=2.8.0

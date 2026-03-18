@@ -1,0 +1,5 @@
+en_backup.db
+migration.log
+.migration_progress.json
+output_dir
+.venv
