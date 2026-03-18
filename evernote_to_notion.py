@@ -311,13 +311,13 @@ class LinkResolver:
     """
 
     LINK_PATTERN = re.compile(
-        r'<a[^>]*href="evernote:///view/\d+/s\d+/([0-9a-f-]{36})/[0-9a-f-]{36}"[^>]*>(.*?)</a>',
+        r'<a[^>]*href="evernote:///view/\d+/s\d+/([0-9a-f-]{36})/[0-9a-f-]{36}/?"[^>]*>(.*?)</a>',
         re.DOTALL,
     )
 
     # Fallback for bare URLs not wrapped in <a> tags
     BARE_LINK_PATTERN = re.compile(
-        r'evernote:///view/\d+/s\d+/([0-9a-f-]{36})/[0-9a-f-]{36}'
+        r'evernote:///view/\d+/s\d+/([0-9a-f-]{36})/[0-9a-f-]{36}/?'
     )
 
     def __init__(self):
@@ -655,6 +655,7 @@ class HTMLToNotionBlocks:
     def __init__(self, attachment_map: dict[str, str] = None):
         self.attachment_map = attachment_map or {}
         self.attachment_placeholder_map: dict[str, str] = {}
+        self.referenced_hashes: set[str] = set()
 
     def convert(self, html_content: str) -> list[dict]:
         blocks = []
@@ -718,13 +719,8 @@ class HTMLToNotionBlocks:
                         "object": "block", "type": "paragraph",
                         "paragraph": {"rich_text": rt},
                     })
-            # Also process child block-level elements
-            for child in el:
-                child_tag = etree.QName(child.tag).localname if isinstance(child.tag, str) else ""
-                if child_tag in ("en-media", "img"):
-                    self._handle_media(child, blocks)
-                elif child_tag in ("ul", "ol", "table", "h1", "h2", "h3", "pre", "blockquote"):
-                    self._walk(child, blocks)
+            # Also process child block-level and media elements (handles deep nesting)
+            self._extract_nested_media(el, blocks)
 
         elif tag in ("ul", "ol"):
             is_numbered = tag == "ol"
@@ -800,8 +796,24 @@ class HTMLToNotionBlocks:
             if el.tail and el.tail.strip():
                 blocks.append(self._paragraph(el.tail.strip()))
 
+    def _extract_nested_media(self, el, blocks):
+        """Recursively process en-media, img, and known block tags deeply nested in rich text tags."""
+        for child in el:
+            child_tag = etree.QName(child.tag).localname if isinstance(child.tag, str) else ""
+            if child_tag == "en-media":
+                self._handle_media(child, blocks)
+            elif child_tag == "img":
+                self._handle_img(child, blocks)
+            elif child_tag in ("ul", "ol", "table", "h1", "h2", "h3", "pre", "blockquote"):
+                self._walk(child, blocks)
+            else:
+                self._extract_nested_media(child, blocks)
+
     def _has_todo_children(self, el) -> bool:
         """Check if an element contains any <en-todo> child elements."""
+        style = el.get("style", "")
+        if "--en-checked:" in style:
+            return True
         for child in el:
             child_tag = etree.QName(child.tag).localname if isinstance(child.tag, str) else ""
             if child_tag == "en-todo":
@@ -809,14 +821,31 @@ class HTMLToNotionBlocks:
         return False
 
     def _extract_todos(self, el, blocks: list):
-        """Extract <en-todo> elements from a parent and create to_do blocks."""
-        for child in el:
-            child_tag = etree.QName(child.tag).localname if isinstance(child.tag, str) else ""
-            if child_tag == "en-todo":
-                checked = child.get("checked", "false") == "true"
-                text = (child.tail or "").strip()
-                if text:
-                    blocks.append(self._todo(text, checked))
+        """Extract an element containing an <en-todo> into a to_do block."""
+        checked = False
+        
+        style = el.get("style", "")
+        if "--en-checked:true" in style:
+            checked = True
+        elif "--en-checked:false" in style:
+            checked = False
+        else:
+            for child in el:
+                child_tag = etree.QName(child.tag).localname if isinstance(child.tag, str) else ""
+                if child_tag == "en-todo":
+                    checked = child.get("checked", "false") == "true"
+                    break
+                
+        rt = self._extract_rich_text(el)
+        has_text = any(s["text"]["content"].strip() for s in rt)
+        
+        if not has_text:
+            rt = [{"type": "text", "text": {"content": " "}}]
+            
+        blocks.append({
+            "object": "block", "type": "to_do",
+            "to_do": {"rich_text": rt, "checked": checked}
+        })
 
     def _extract_codeblock_text(self, el) -> str:
         """
@@ -849,8 +878,10 @@ class HTMLToNotionBlocks:
                 "object": "block", "type": block_type,
                 block_type: {"type": "file_upload", "file_upload": {"id": file_upload_id}},
             })
+            self.referenced_hashes.add(hash_val)
         elif hash_val and hash_val in self.attachment_placeholder_map:
             blocks.append(self._paragraph(self.attachment_placeholder_map[hash_val]))
+            self.referenced_hashes.add(hash_val)
 
     def _handle_img(self, el, blocks):
         src = el.get("src", "")
@@ -897,6 +928,18 @@ class HTMLToNotionBlocks:
         """
         spans = []
         self._collect_spans(el, spans, annotations={}, link=None)
+        
+        # Clean up leading/trailing whitespace lines resulting from block conversions
+        while spans and not spans[0]["text"]["content"].strip():
+            spans.pop(0)
+        if spans:
+            spans[0]["text"]["content"] = spans[0]["text"]["content"].lstrip('\r\n')
+            
+        while spans and not spans[-1]["text"]["content"].strip():
+            spans.pop()
+        if spans:
+            spans[-1]["text"]["content"] = spans[-1]["text"]["content"].rstrip('\r\n')
+
         # Filter empty spans and enforce the 2000-char limit per span
         result = []
         for span in spans:
@@ -959,7 +1002,10 @@ class HTMLToNotionBlocks:
         if tag == "a":
             href = el.get("href", "")
             if href:
-                new_link = {"url": href}
+                href = href.strip()
+                # Notion strictly requires http, https, or mailto and limits length
+                if len(href) <= 2000 and href.startswith(("http://", "https://", "mailto:")):
+                    new_link = {"url": href}
 
         # Add this element's direct text
         if el.text:
@@ -973,20 +1019,41 @@ class HTMLToNotionBlocks:
         # Recurse into children
         for child in el:
             child_tag = etree.QName(child.tag).localname if isinstance(child.tag, str) else ""
-            # Skip block-level elements — they're handled by _walk
+            # Skip TRUE block-level elements that we map to unique Notion blocks
             if child_tag in ("en-media", "img", "ul", "ol", "table",
-                             "h1", "h2", "h3", "pre", "blockquote", "hr",
-                             "en-todo", "div", "p"):
+                             "h1", "h2", "h3", "pre", "blockquote", "hr"):
                 continue
+
+            if child_tag == "br":
+                spans.append({"type": "text", "text": {"content": "\n"}})
+
+            is_block = child_tag in ("div", "p")
+            if is_block and spans:
+                last_text = spans[-1]["text"]["content"]
+                if last_text and not last_text.endswith("\n"):
+                    spans.append({"type": "text", "text": {"content": "\n"}})
+
             self._collect_spans(child, spans, new_annotations, new_link)
+
+            if is_block and spans:
+                last_text = spans[-1]["text"]["content"]
+                if last_text and not last_text.endswith("\n"):
+                    spans.append({"type": "text", "text": {"content": "\n"}})
+
             # Add tail text (text after the child's closing tag)
             if child.tail:
-                span = {"type": "text", "text": {"content": child.tail}}
-                if new_annotations:
-                    span["annotations"] = dict(new_annotations)
-                if new_link:
-                    span["text"]["link"] = new_link
-                spans.append(span)
+                tail_text = child.tail
+                # If tail is pure whitespace and follows a block element, it's just XML indentation
+                if is_block and tail_text.strip() == "":
+                    tail_text = ""
+
+                if tail_text:
+                    span = {"type": "text", "text": {"content": tail_text}}
+                    if new_annotations:
+                        span["annotations"] = dict(new_annotations)
+                    if new_link:
+                        span["text"]["link"] = new_link
+                    spans.append(span)
 
     # -- Rich text helpers --------------------------------------------------
 
@@ -1052,7 +1119,20 @@ class HTMLToNotionBlocks:
                 "type": "table_row",
                 "table_row": {"cells": [[{"type": "text", "text": {"content": c[:NOTION_TEXT_LIMIT]}}] for c in padded]},
             })
-        return [{"object": "block", "type": "table", "table": {"table_width": width, "has_column_header": True, "children": table_rows}}]
+        
+        blocks = []
+        for i in range(0, len(table_rows), 100):
+            chunk = table_rows[i:i + 100]
+            blocks.append({
+                "object": "block", 
+                "type": "table", 
+                "table": {
+                    "table_width": width, 
+                    "has_column_header": True if i == 0 else False,
+                    "children": chunk
+                }
+            })
+        return blocks
 
 
 # ---------------------------------------------------------------------------
@@ -1079,18 +1159,19 @@ class NotionUploader:
                     raise
         raise RuntimeError(f"API call failed after {MAX_RETRY} retries")
 
-    def get_or_create_notebook_db(self, notebook_name: str) -> str:
-        if notebook_name in self._notebook_db_cache:
-            return self._notebook_db_cache[notebook_name]
+    def get_or_create_main_db(self) -> str:
+        db_key = "MAIN_DB"
+        if db_key in self._notebook_db_cache:
+            return self._notebook_db_cache[db_key]
         db = self._api_call(
             self.client.databases.create,
             parent={"type": "page_id", "page_id": self.parent_page_id},
-            title=[{"type": "text", "text": {"content": f"📒 {notebook_name}"}}],
+            title=[{"type": "text", "text": {"content": "📒 Evernote Notes"}}],
             initial_data_source={
                 "properties": {
                     "Name": {"title": {}},
                     "Tags": {"multi_select": {}},
-                    "Notebook": {"rich_text": {}},
+                    "Notebook": {"select": {}},
                     "Created": {"date": {}},
                     "Updated": {"date": {}},
                     "Reminder": {"date": {}},
@@ -1101,8 +1182,8 @@ class NotionUploader:
         # Response includes data_sources[0].id — use that as parent for page creation.
         data_sources = db.get("data_sources", [])
         db_id = data_sources[0]["id"] if data_sources else db["id"]
-        self._notebook_db_cache[notebook_name] = db_id
-        log.info(f"Created notebook database: {notebook_name} (data_source_id={db_id})")
+        self._notebook_db_cache[db_key] = db_id
+        log.info(f"Created main database (data_source_id={db_id})")
         return db_id
 
     # Notion bans these extensions (executable binaries)
@@ -1141,6 +1222,7 @@ class NotionUploader:
                 upload_url,
                 headers={
                     "Authorization": f"Bearer {self.client.options.auth}",
+                    "Notion-Version": self.client.options.notion_version,
                     # Do NOT set Content-Type — requests handles multipart boundary
                 },
                 files={"file": (filename, att.data, att.mime_type)},
@@ -1155,7 +1237,7 @@ class NotionUploader:
 
     def create_note_page(self, note: EvernoteNote, stats: MigrationStats,
                          link_resolver: Optional[LinkResolver] = None) -> Optional[str]:
-        db_id = self.get_or_create_notebook_db(note.notebook or "Default Notebook")
+        db_id = self.get_or_create_main_db()
 
         # Process attachments
         processor = AttachmentProcessor(stats)
@@ -1178,7 +1260,7 @@ class NotionUploader:
 
         # Resolve internal links in content (pass 1)
         content = note.content_html
-        if link_resolver and link_resolver.has_guids():
+        if link_resolver:
             content = link_resolver.rewrite_content_links(content, stats)
 
         # Convert to Notion blocks
@@ -1197,9 +1279,7 @@ class NotionUploader:
             })
 
         # Append non-inline attachments
-        referenced_hashes = set(attachment_map.keys()) & set(
-            h for h in attachment_map if any(h in str(b) for b in blocks)
-        )
+        referenced_hashes = converter.referenced_hashes
         for file_id, att in uploaded_file_ids:
             if att.hash_md5 not in referenced_hashes:
                 block_type = "image" if att.mime_type.startswith("image/") else "file"
@@ -1212,10 +1292,11 @@ class NotionUploader:
             blocks.append({"object": "block", "type": "bookmark", "bookmark": {"url": note.source_url}})
 
         # Build properties
+        notebook_name = note.notebook or "Default Notebook"
         properties = {
             "Name": {"title": [{"text": {"content": note.title[:2000]}}]},
             "Tags": {"multi_select": [{"name": t[:100]} for t in note.tags[:25]]},
-            "Notebook": {"rich_text": [{"text": {"content": note.notebook}}]},
+            "Notebook": {"select": {"name": notebook_name[:100]}},
         }
         if note.created:
             properties["Created"] = {"date": {"start": note.created.isoformat()}}

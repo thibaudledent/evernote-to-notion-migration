@@ -50,7 +50,8 @@ Migrates Evernote `.enex` exports to Notion via the **official Notion API**, wit
 │                      ▼                                       │
 │  ┌───────────────────────────────────────────────────────┐   │
 │  │ Create Notion pages                                   │   │
-│  │ - One database per notebook                           │   │
+│  │ - A single database for all notes                     │   │
+│  │ - Original notebooks are saved as a Select property   │   │
 │  │ - Tags as multi-select properties                     │   │
 │  │ - Upload attachments via File Upload API              │   │
 │  └───────────────────┬───────────────────────────────────┘   │
@@ -66,22 +67,18 @@ Migrates Evernote `.enex` exports to Notion via the **official Notion API**, wit
 
 ```
 📄 Evernote Migration (parent page you create)
-├── 📊 📒 Work Notes (database)
-│   ├── 📄 Meeting 2024-01-15  [Tags: work, meeting]  [Reminder: 2024-01-20]
-│   ├── 📄 Project Plan         [Tags: work, project]
-│   │       └── ... [INTERNAL LINK → Meeting 2024-01-15] ...
-│   └── ...
-├── 📊 📒 Personal (database)
-│   ├── 📄 Secret Note
-│   │       └── --- BEGIN_ENCRYPTED_CONTENT ---
-│   │           my decrypted secret text
-│   │           --- END_ENCRYPTED_CONTENT ---
-│   └── ...
-└── 📊 📒 Recipes (database)
+└── 📊 📒 Evernote Notes (single database for all notes)
+    ├── 📄 Meeting 2024-01-15  [Notebook: Work Notes] [Tags: work, meeting] [Reminder: 2024-01-20]
+    ├── 📄 Project Plan        [Notebook: Work Notes] [Tags: work, project]
+    │       └── ... [INTERNAL LINK → Meeting 2024-01-15] ...
+    ├── 📄 Secret Note         [Notebook: Personal]
+    │       └── --- BEGIN_ENCRYPTED_CONTENT ---
+    │           my decrypted secret text
+    │           --- END_ENCRYPTED_CONTENT ---
     └── ...
 ```
 
-Each database has columns: **Name, Tags, Notebook, Created, Updated, Reminder, Source URL**.
+The database has columns: **Name, Tags, Notebook (Select property), Created, Updated, Reminder, Source URL**.
 
 ---
 
@@ -341,5 +338,5 @@ At the end, the script prints a report like:
 - Complex web clips may lose formatting (Evernote stores raw HTML)
 - Pre-2014 RC2 encrypted notes are not decryptable (only ENC0/AES)
 - Evernote OCR / image search has no Notion equivalent
-- Notebook stacks are flattened (each notebook = one database)
-- Calendar view for reminders must be added manually to each database after migration (one-time setup per database, not per note)
+- Notebook stacks are flattened (all notes share the same database and use the "Notebook" Select property)
+- Calendar view for reminders must be added manually to the database after migration
