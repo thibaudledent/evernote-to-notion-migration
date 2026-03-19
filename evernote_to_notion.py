@@ -1004,7 +1004,7 @@ class HTMLToNotionBlocks:
             if href:
                 href = href.strip()
                 # Notion strictly requires http, https, or mailto and limits length
-                if len(href) <= 1900 and href.startswith(("http://", "https://", "mailto:")):
+                if len(href) <= NOTION_TEXT_LIMIT and href.startswith(("http://", "https://", "mailto:")):
                     new_link = {"url": href}
 
         # Add this element's direct text
@@ -1294,7 +1294,7 @@ class NotionUploader:
         # Build properties
         notebook_name = note.notebook or "Default Notebook"
         properties = {
-            "Name": {"title": [{"text": {"content": note.title[:1900]}}]},
+            "Name": {"title": [{"text": {"content": note.title[:NOTION_TEXT_LIMIT]}}]},
             "Tags": {"multi_select": [{"name": t[:100]} for t in note.tags[:25]]},
             "Notebook": {"select": {"name": notebook_name[:100]}},
         }
