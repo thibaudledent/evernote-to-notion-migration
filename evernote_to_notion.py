@@ -51,7 +51,7 @@ MAX_RETRY = 5                             # Max retries on API rate-limit
 RESUME_FILE_DEFAULT = ".migration_progress.json"
 
 # Notion API text block character limit
-NOTION_TEXT_LIMIT = 2000
+NOTION_TEXT_LIMIT = 1900
 
 # Evernote encryption constants
 ENC0_HEADER = b"ENC0"
@@ -63,7 +63,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler("migration.log", encoding="utf-8"),
+        logging.FileHandler("migration.log", encoding="utf-8", mode="w"),
         logging.StreamHandler(sys.stdout),
     ],
 )
@@ -1004,7 +1004,7 @@ class HTMLToNotionBlocks:
             if href:
                 href = href.strip()
                 # Notion strictly requires http, https, or mailto and limits length
-                if len(href) <= 2000 and href.startswith(("http://", "https://", "mailto:")):
+                if len(href) <= 1900 and href.startswith(("http://", "https://", "mailto:")):
                     new_link = {"url": href}
 
         # Add this element's direct text
@@ -1294,7 +1294,7 @@ class NotionUploader:
         # Build properties
         notebook_name = note.notebook or "Default Notebook"
         properties = {
-            "Name": {"title": [{"text": {"content": note.title[:2000]}}]},
+            "Name": {"title": [{"text": {"content": note.title[:1900]}}]},
             "Tags": {"multi_select": [{"name": t[:100]} for t in note.tags[:25]]},
             "Notebook": {"select": {"name": notebook_name[:100]}},
         }
@@ -1307,22 +1307,50 @@ class NotionUploader:
         if note.source_url:
             properties["Source URL"] = {"url": note.source_url}
 
-        # Create page
-        page = self._api_call(
-            self.client.pages.create,
-            parent={"data_source_id": db_id},
-            properties=properties,
-            children=blocks[:NOTION_BLOCK_LIMIT],
-        )
+        # Create page empty first
+        try:
+            page = self._api_call(
+                self.client.pages.create,
+                parent={"data_source_id": db_id},
+                properties=properties,
+            )
+        except APIResponseError as e:
+            if "Source URL" in properties and e.status == 400:
+                log.warning(f"Failed to create page with properties ({e}), retrying without Source URL")
+                del properties["Source URL"]
+                page = self._api_call(
+                    self.client.pages.create,
+                    parent={"data_source_id": db_id},
+                    properties=properties,
+                )
+            else:
+                raise
+
         page_id = page["id"]
 
-        remaining = blocks[NOTION_BLOCK_LIMIT:]
+        # Append blocks in batches
+        remaining = blocks
         while remaining:
-            self._api_call(
-                self.client.blocks.children.append,
-                block_id=page_id, children=remaining[:NOTION_BLOCK_LIMIT],
-            )
+            batch = remaining[:NOTION_BLOCK_LIMIT]
             remaining = remaining[NOTION_BLOCK_LIMIT:]
+            try:
+                self._api_call(
+                    self.client.blocks.children.append,
+                    block_id=page_id, children=batch,
+                )
+            except APIResponseError as e:
+                if e.status == 400:
+                    log.warning(f"Batch append failed with 400 Bad Request. Falling back to block-by-block. Error: {e}")
+                    for block in batch:
+                        try:
+                            self._api_call(
+                                self.client.blocks.children.append,
+                                block_id=page_id, children=[block],
+                            )
+                        except APIResponseError as be:
+                            log.error(f"Failed to append individual block. Skipping block. Error: {be}")
+                else:
+                    raise
 
         return page_id
 
@@ -1376,6 +1404,12 @@ def discover_enex_files(paths: list[str]) -> list[str]:
 def run_migration(args):
     stats = MigrationStats()
     resume = ResumeTracker(args.resume_file)
+
+    if args.ignore_resume:
+        log.info(f"🚀 Ignore resume mode enabled. Ignoring {len(resume.completed)} previously completed notes from resume file.")
+        resume.completed.clear()
+    elif resume.completed:
+        log.info(f"⏭️ Resume mode active by default: {len(resume.completed)} previously migrated notes will be skipped. Use --ignore-resume to migrate everything.")
 
     # Setup decryptor if passphrase provided
     decryptor = None
@@ -1531,6 +1565,8 @@ Examples:
     parser.add_argument("--dry-run", action="store_true", help="Parse only — don't upload")
     parser.add_argument("--resume-file", default=RESUME_FILE_DEFAULT,
                         help=f"Resume state file (default: {RESUME_FILE_DEFAULT})")
+    parser.add_argument("--ignore-resume", action="store_true",
+                        help="Ignore the resume state file and attempt to migrate all notes.")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
 
     args = parser.parse_args()
