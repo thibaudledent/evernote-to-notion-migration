@@ -1245,20 +1245,38 @@ class NotionUploader:
         placeholder_map = {}
         uploaded_file_ids = []
 
+        # 1. Sequentially preprocess attachments
+        to_upload = []
         for att in note.attachments:
             processed = processor.process(att)
             if processed is None:
                 placeholder_map[att.hash_md5] = f"[ATTACHMENT REMOVED: {att.filename} was larger than 5MB]"
-                continue
-            file_upload_id = self.upload_file(processed)
-            if file_upload_id:
-                attachment_map[att.hash_md5] = file_upload_id
-                uploaded_file_ids.append((file_upload_id, processed))
-                stats.attachments_uploaded += 1
             else:
-                placeholder_map[att.hash_md5] = f"[ATTACHMENT UPLOAD FAILED: {att.filename}]"
+                to_upload.append((att, processed))
 
-        # Resolve internal links in content (pass 1)
+        # 2. Upload in parallel (network I/O bound)
+        import concurrent.futures
+        if to_upload:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+                # Submit upload tasks
+                future_to_att = {
+                    executor.submit(self.upload_file, processed): (att, processed)
+                    for att, processed in to_upload
+                }
+                for future in concurrent.futures.as_completed(future_to_att):
+                    att, processed = future_to_att[future]
+                    try:
+                        file_upload_id = future.result()
+                        if file_upload_id:
+                            attachment_map[att.hash_md5] = file_upload_id
+                            uploaded_file_ids.append((file_upload_id, processed))
+                            stats.attachments_uploaded += 1
+                        else:
+                            placeholder_map[att.hash_md5] = f"[ATTACHMENT UPLOAD FAILED: {att.filename}]"
+                    except Exception as e:
+                        placeholder_map[att.hash_md5] = f"[ATTACHMENT UPLOAD FAILED: {att.filename} ({e})]"
+
+        # Resolve internal links in content
         content = note.content_html
         if link_resolver:
             content = link_resolver.rewrite_content_links(content, stats)
@@ -1273,7 +1291,7 @@ class NotionUploader:
             blocks.insert(0, {
                 "object": "block", "type": "callout",
                 "callout": {
-                    "rich_text": [{"type": "text", "text": {"content": f"⏰ Reminder: {note.reminder_time.strftime('%Y-%m-%d %H:%M')}"}}],
+                    "rich_text": [{"type": "text", "text": {"content": f"Reminder: {note.reminder_time.strftime('%Y-%m-%d %H:%M')}"}}],
                     "icon": {"type": "emoji", "emoji": "⏰"},
                 },
             })
@@ -1286,6 +1304,19 @@ class NotionUploader:
                 blocks.append({
                     "object": "block", "type": block_type,
                     block_type: {"type": "file_upload", "file_upload": {"id": file_id}},
+                })
+
+        # Append placeholders for removed/failed non-inline attachments
+        for att in note.attachments:
+            if att.hash_md5 in placeholder_map and att.hash_md5 not in referenced_hashes:
+                blocks.append({
+                    "object": "block",
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [
+                            {"type": "text", "text": {"content": placeholder_map[att.hash_md5][:NOTION_TEXT_LIMIT]}}
+                        ]
+                    }
                 })
 
         if note.source_url:
