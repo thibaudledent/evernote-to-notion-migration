@@ -1286,16 +1286,6 @@ class NotionUploader:
         converter.attachment_placeholder_map = placeholder_map
         blocks = converter.convert(content)
 
-        # Add reminder callout
-        if note.reminder_time:
-            blocks.insert(0, {
-                "object": "block", "type": "callout",
-                "callout": {
-                    "rich_text": [{"type": "text", "text": {"content": f"Reminder: {note.reminder_time.strftime('%Y-%m-%d %H:%M')}"}}],
-                    "icon": {"type": "emoji", "emoji": "⏰"},
-                },
-            })
-
         # Append non-inline attachments
         referenced_hashes = converter.referenced_hashes
         for file_id, att in uploaded_file_ids:
